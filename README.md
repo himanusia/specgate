@@ -1,0 +1,43 @@
+# specgate
+
+Deterministic consistency gate for software specifications modified by LLM agents. Specs are stored in `specs/spec.db` (SQLite), rendered automatically to `specs/*.md`, and commits are blocked until every affected relation is reviewed.
+
+## Install
+
+```sh
+./build.sh
+npm install -g ./dist/specgate-0.1.0.tgz
+```
+
+## Quick Start
+
+```sh
+cd your-repo
+specgate init
+specgate guide                  # copy rules into CLAUDE.md or AGENTS.md
+specgate import specs.json      # dry run preview
+specgate import specs.json --yes
+```
+
+See `examples/shop.json` for the input format. Free-form text, SRS documents, user stories, or OpenAPI files are structured by the agent into this JSON format and approved by a human before saving.
+
+## Daily Workflow
+
+```sh
+specgate get cart-page
+specgate edit cart-page --body "Displays cart items from [[cart-endpoint]]. Supports promo codes."
+specgate pending
+specgate check cart-page checkout-page --result unchanged --reason "No checkout change needed"
+specgate graph                  # print Mermaid graph
+git add specs && git commit
+```
+
+A relation `A -> B` means `B` must be reviewed whenever `A` changes. Run `specgate help` for all commands.
+
+## Limitations
+
+- Unrecorded relations cannot be detected automatically.
+- Semantically wrong reasons are still accepted by the gate, so review `specs/CHECKS.md` in pull requests.
+- Local hooks can be skipped with `git commit --no-verify`; run `specgate verify` in CI.
+- Each spec can only be edited once per commit to prevent agent loops; further edits require `--human` in an interactive terminal.
+- Resolve cross-branch conflicts on `specs/spec.db` using `specgate merge`.

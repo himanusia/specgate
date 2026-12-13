@@ -1,0 +1,67 @@
+{
+  "specs": [
+    {
+      "id": "product-page",
+      "group": "interface",
+      "title": "Product page",
+      "body": "Displays product catalog and add-to-cart button.",
+      "owner": "",
+      "relations": [
+        "cart-page"
+      ]
+    },
+    {
+      "id": "cart-page",
+      "group": "interface",
+      "title": "Cart page",
+      "body": "Displays cart items fetched from [[cart-endpoint]].",
+      "owner": "",
+      "relations": [
+        "checkout-page",
+        "cart-endpoint"
+      ]
+    },
+    {
+      "id": "checkout-page",
+      "group": "interface",
+      "title": "Checkout page",
+      "body": "Displays order total and payment options.",
+      "owner": "",
+      "relations": [
+        "checkout-endpoint"
+      ]
+    },
+    {
+      "id": "cart-endpoint",
+      "group": "interface",
+      "title": "Cart endpoint",
+      "body": "Adds, removes, and reads items from [[cart-data]].",
+      "owner": "",
+      "relations": [
+        "cart-page",
+        "cart-data",
+        "checkout-endpoint"
+      ]
+    },
+    {
+      "id": "checkout-endpoint",
+      "group": "interface",
+      "title": "Checkout endpoint",
+      "body": "Processes payment for the current cart.",
+      "owner": "",
+      "relations": [
+        "checkout-page"
+      ]
+    },
+    {
+      "id": "cart-data",
+      "group": "data",
+      "title": "Cart data",
+      "body": "Stores cart items for each user.",
+      "owner": "",
+      "relations": [
+        "cart-endpoint"
+      ]
+    }
+  ]
+}

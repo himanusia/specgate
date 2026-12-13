@@ -1,0 +1,17 @@
+{
+  "name": "specgate",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Deterministic spec consistency gate for LLM agents: SQLite graph, generated Markdown, and Git hooks",
+  "bin": {
+    "specgate": "specgate.js"
+  },
+  "files": [
+    "specgate.js",
+    "bin",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  }
+}

@@ -34,17 +34,18 @@ const guideText = `Rules for agents using specgate:
 const helpText = `specgate <command>
 
   init                                    initialize specs/ and install Git hooks
-  add <id> --group G --title T --body B [--owner O] [--to a,b] [--both c,d] --yes
+  add <id> --group G --title T --body B [--owner O] [--to a,b] [--from c,d] [--both e,f] --yes
   import <file.json> --yes                import multiple specs at once
   edit <id> [--body B] [--title T] [--group G] [--owner O] [--human]
   rm <id>                                 delete a spec (only if it has no relations)
   link <from> <to> [--both]               when <from> changes, <to> must be checked
   unlink <from> <to> --reason R [--by B]  remove relation and log reason
-  list | get <id> | pending               read specs (add --json for JSON output)
+  list [--group G] [--prefix P] [--json]  list specs with optional filters
+  get <id> [--json] | pending [--json]    inspect a spec or pending relations
   check <from> <to> --result updated|unchanged --reason R [--by B]
   verify [--staged]                       check all consistency rules (used by hooks and CI)
   merge [--pick id=ours,id2=theirs]       resolve specs/ conflicts during git merge
-  graph                                   print spec graph in Mermaid format
+  graph [--group G] [--prefix P] [--focus ID]  print spec graph in Mermaid format
   guide                                   print rules for LLM agents
 
 Groups: functional, interface, data, quality, constraint
@@ -61,7 +62,8 @@ func fail(f string, a ...any) error { return fmt.Errorf(f, a...) }
 
 var valueOpts = map[string]bool{
 	"group": true, "title": true, "body": true, "owner": true,
-	"to": true, "both": false, "reason": true, "result": true, "by": true, "pick": true,
+	"to": true, "from": true, "both": false, "reason": true, "result": true, "by": true, "pick": true,
+	"prefix": true, "focus": true,
 }
 var flagOpts = map[string]bool{
 	"yes": true, "json": true, "staged": true, "human": true, "both": true,
@@ -294,30 +296,14 @@ func (d *Store) pending() []Pending {
 
 // problems evaluates all four consistency rules. md holds the actual .md files present.
 func (d *Store) problems(md map[string]string) (m []string) {
-	rel := map[Relation]bool{}
 	for _, r := range d.Relations {
 		for _, x := range []string{r.From, r.To} {
 			if _, ok := d.Specs[x]; !ok {
 				m = append(m, "relation points to missing spec: "+r.From+" -> "+r.To)
 			}
 		}
-		rel[r] = true
 	}
-	for _, id := range d.ids() {
-		seen := map[string]bool{}
-		for _, t := range refPattern.FindAllStringSubmatch(d.Specs[id].Body, -1) {
-			x := t[1]
-			if x == id || seen[x] {
-				continue
-			}
-			seen[x] = true
-			if _, ok := d.Specs[x]; !ok {
-				m = append(m, id+" references missing spec: "+x)
-			} else if !rel[Relation{x, id}] {
-				m = append(m, id+" references "+x+" but relation "+x+" -> "+id+" is missing")
-			}
-		}
-	}
+	m = append(m, d.refProblems(d.ids(), false)...)
 	for _, p := range d.pending() {
 		m = append(m, "unchecked relation: "+p.From+" -> "+p.To)
 	}
@@ -347,6 +333,80 @@ func (d *Store) problems(md map[string]string) (m []string) {
 		}
 	}
 	return
+}
+
+func isValidGroup(g string) bool {
+	for _, x := range validGroups {
+		if x == g {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *Store) refProblems(ids []string, withHint bool) (m []string) {
+	rel := map[Relation]bool{}
+	for _, r := range d.Relations {
+		rel[r] = true
+	}
+	for _, id := range ids {
+		s, ok := d.Specs[id]
+		if !ok {
+			continue
+		}
+		seen := map[string]bool{}
+		for _, t := range refPattern.FindAllStringSubmatch(s.Body, -1) {
+			x := t[1]
+			if x == id || seen[x] {
+				continue
+			}
+			seen[x] = true
+			if _, exists := d.Specs[x]; !exists {
+				m = append(m, id+" references missing spec: "+x)
+			} else if !rel[Relation{x, id}] {
+				msg := id + " references " + x + " but relation " + x + " -> " + id + " is missing"
+				if withHint {
+					msg += fmt.Sprintf(" (add %q to %q's relations or run: specgate link %s %s)", id, x, x, id)
+				}
+				m = append(m, msg)
+			}
+		}
+	}
+	return
+}
+
+func (d *Store) filterIDs(group, prefix, focus string) ([]string, error) {
+	if group != "" && !isValidGroup(group) {
+		return nil, fail("invalid group %q: choose from %s", group, strings.Join(validGroups, ", "))
+	}
+	var allowed map[string]bool
+	if focus != "" {
+		if _, err := d.spec(focus); err != nil {
+			return nil, err
+		}
+		allowed = map[string]bool{focus: true}
+		for _, r := range d.Relations {
+			if r.From == focus {
+				allowed[r.To] = true
+			} else if r.To == focus {
+				allowed[r.From] = true
+			}
+		}
+	}
+	var out []string
+	for _, id := range d.ids() {
+		if allowed != nil && !allowed[id] {
+			continue
+		}
+		if group != "" && d.Specs[id].Group != group {
+			continue
+		}
+		if prefix != "" && !strings.HasPrefix(id, prefix) {
+			continue
+		}
+		out = append(out, id)
+	}
+	return out, nil
 }
 
 func (d *Store) ids() (r []string) {
@@ -593,15 +653,19 @@ func run(in []string) error {
 	}
 	switch cmd {
 	case "list":
+		ids, err := d.filterIDs(a.o["group"], a.o["prefix"], "")
+		if err != nil {
+			return err
+		}
 		if a.has("json") {
 			r := []Spec{}
-			for _, id := range d.ids() {
+			for _, id := range ids {
 				r = append(r, d.Specs[id])
 			}
 			return printJSON(r)
 		}
 		for _, g := range validGroups {
-			for _, id := range d.ids() {
+			for _, id := range ids {
 				if s := d.Specs[id]; s.Group == g {
 					fmt.Printf("%-11s %-28s %s\n", g, id, s.Title)
 				}
@@ -615,14 +679,24 @@ func run(in []string) error {
 		printPending(d)
 		return nil
 	case "graph":
+		ids, err := d.filterIDs(a.o["group"], a.o["prefix"], a.o["focus"])
+		if err != nil {
+			return err
+		}
 		fmt.Println("flowchart LR")
 		idx := map[string]int{}
-		for i, id := range d.ids() {
+		for i, id := range ids {
 			idx[id] = i
 			fmt.Printf("  n%d[\"%s\"]\n", i, strings.ReplaceAll(d.Specs[id].Title, "\"", "#quot;"))
 		}
 		keys, sources := d.pairs()
 		for _, k := range keys {
+			if _, ok0 := idx[k[0]]; !ok0 {
+				continue
+			}
+			if _, ok1 := idx[k[1]]; !ok1 {
+				continue
+			}
 			x, y, edge := sources[k][0], k[1], "-->"
 			if x == k[1] {
 				y = k[0]
@@ -696,10 +770,18 @@ func run(in []string) error {
 				}
 			}
 		}
-		for _, x := range splitCSV(a.o["both"]) {
+		for _, x := range append(splitCSV(a.o["from"]), splitCSV(a.o["both"])...) {
 			if err := d.addRelation(x, a.pos[0]); err != nil {
 				return err
 			}
+		}
+		var addedIDs []string
+		for _, s := range payload.Specs {
+			addedIDs = append(addedIDs, s.ID)
+		}
+		refErrs := d.refProblems(addedIDs, true)
+		if cmd == "import" && len(refErrs) > 0 {
+			return fail("invalid references in import:\n  %s", strings.Join(refErrs, "\n  "))
 		}
 		for _, s := range payload.Specs {
 			fmt.Printf("%s (%s): %s\n", s.ID, s.Group, s.Title)
@@ -710,6 +792,9 @@ func run(in []string) error {
 					fmt.Printf("  <- %s\n", r.From)
 				}
 			}
+		}
+		for _, w := range refErrs {
+			fmt.Printf("Warning: %s\n", w)
 		}
 		if !a.has("yes") {
 			fmt.Println("\nNot saved (dry run). After human approval, re-run with --yes.")
@@ -768,6 +853,9 @@ func run(in []string) error {
 			afterWrite = se.save
 		}
 		d.Specs[id] = s
+		for _, w := range d.refProblems([]string{id}, true) {
+			fmt.Printf("Warning: %s\n", w)
+		}
 	case "rm":
 		id := a.pos[0]
 		if _, err := d.spec(id); err != nil {

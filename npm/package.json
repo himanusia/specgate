@@ -1,7 +1,9 @@
 {
   "name": "specgate",
   "version": "0.1.0",
-  "private": true,
+  "publishConfig": {
+    "access": "public"
+  },
   "description": "Deterministic spec consistency gate for LLM agents: SQLite graph, generated Markdown, and Git hooks",
   "bin": {
     "specgate": "specgate.js"

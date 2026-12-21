@@ -5,8 +5,14 @@ Deterministic consistency gate for software specifications modified by LLM agent
 ## Install
 
 ```sh
+npm install -g @himanusia/specgate
+```
+
+Or build locally from source:
+
+```sh
 ./build.sh
-npm install -g ./dist/specgate-0.1.0.tgz
+npm install -g ./dist/himanusia-specgate-0.1.0.tgz
 ```
 
 ## Quick Start

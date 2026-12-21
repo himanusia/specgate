@@ -264,3 +264,128 @@ func TestExistingHookPreserved(t *testing.T) {
 		t.Fatal(string(b))
 	}
 }
+
+func TestRobustnessAndBoundary(t *testing.T) {
+	r := newRepo(t)
+
+	// Boundary & invalid inputs: reserved ID, invalid ID format, empty/whitespace body, multiline title, self-link.
+	r.reject("reserved", "specgate", "add", "checks", "--group", "functional", "--title", "X", "--body", "x", "--yes")
+	r.reject("invalid id", "specgate", "add", "Cart_Page!", "--group", "functional", "--title", "X", "--body", "x", "--yes")
+	r.reject("cannot be empty", "specgate", "add", "empty-body", "--group", "functional", "--title", "Empty", "--body", "   ", "--yes")
+	r.reject("single non-empty line", "specgate", "add", "multi-title", "--group", "functional", "--title", "Line1\nLine2", "--body", "ok", "--yes")
+	r.reject("cannot relate to itself", "specgate", "link", "cart-page", "cart-page")
+
+	// Special / unusual characters in title, owner, body, and check reason (quotes, pipes, Unicode, malformed brackets).
+	r.ok("specgate", "add", "edge-spec",
+		"--group", "quality",
+		"--title", `Spec "Khusus" | Batas <= 2s (α/β)`,
+		"--owner", "Tim | QA & Dev",
+		"--body", "Mendukung Rp10.000, karakter [tunggal], [[cart-page]], dan simbol | \" ' \\.",
+		"--to", "cart-page",
+		"--yes")
+	r.ok("specgate", "link", "cart-page", "edge-spec")
+	r.ok("specgate", "check", "edge-spec", "cart-page", "--result", "unchanged", "--reason", "Ada | pipa\ndan baris baru \"aman\"")
+	r.ok("specgate", "verify")
+	r.commit()
+
+	// Verify Markdown table escaping in CHECKS.md and Mermaid quote escaping in graph output.
+	checksMD, err := os.ReadFile(filepath.Join(r.dir, "specs", "CHECKS.md"))
+	if err != nil || !strings.Contains(string(checksMD), `Ada \| pipa dan baris baru "aman"`) {
+		t.Fatalf("CHECKS.md failed to escape special characters:\n%s", string(checksMD))
+	}
+	if g := r.ok("specgate", "graph"); !strings.Contains(g, `#quot;Khusus#quot;`) {
+		t.Fatalf("graph output failed to escape quotes:\n%s", g)
+	}
+
+	// Cycle termination boundary: A -> B -> C -> A must still stop when agent tries to edit a node twice before commit.
+	r.ok("specgate", "add", "cyc-a", "--group", "functional", "--title", "Cycle A", "--body", "A", "--yes")
+	r.ok("specgate", "add", "cyc-b", "--group", "functional", "--title", "Cycle B", "--body", "B", "--yes")
+	r.ok("specgate", "add", "cyc-c", "--group", "functional", "--title", "Cycle C", "--body", "C", "--yes")
+	r.ok("specgate", "link", "cyc-a", "cyc-b")
+	r.ok("specgate", "link", "cyc-b", "cyc-c")
+	r.ok("specgate", "link", "cyc-c", "cyc-a")
+	for _, p := range [][2]string{{"cyc-a", "cyc-b"}, {"cyc-b", "cyc-c"}, {"cyc-c", "cyc-a"}} {
+		r.ok("specgate", "check", p[0], p[1], "--result", "unchanged", "--reason", "init cycle")
+	}
+	r.commit()
+
+	r.ok("specgate", "edit", "cyc-a", "--body", "A v2")
+	r.ok("specgate", "edit", "cyc-b", "--body", "B v2")
+	r.ok("specgate", "edit", "cyc-c", "--body", "C v2")
+	r.reject("already edited once", "specgate", "edit", "cyc-a", "--body", "A v3")
+}
+
+func TestImportValidatesReferences(t *testing.T) {
+	r := repo{t, t.TempDir()}
+	r.ok("git", "init", "-qb", "main")
+	for _, k := range [][2]string{{"user.name", "Tester"}, {"user.email", "test@example.com"}, {"commit.gpgsign", "false"}, {"core.hooksPath", ".git/hooks"}} {
+		r.ok("git", "config", k[0], k[1])
+	}
+	r.ok("specgate", "init")
+
+	// Missing incoming relation (a references [[b]], but b does not have relation b -> a).
+	badRel := `{"specs":[
+		{"id":"a","group":"functional","title":"Spec A","body":"Uses [[b]].","owner":"","relations":["b"]},
+		{"id":"b","group":"data","title":"Spec B","body":"Data B.","owner":"","relations":[]}
+	]}`
+	pBadRel := filepath.Join(t.TempDir(), "bad-rel.json")
+	os.WriteFile(pBadRel, []byte(badRel), 0o644)
+	r.reject("relation b -> a is missing", "specgate", "import", pBadRel)
+	r.reject("relation b -> a is missing", "specgate", "import", pBadRel, "--yes")
+
+	// Missing target spec in [[ghost]].
+	badRef := `{"specs":[
+		{"id":"a","group":"functional","title":"Spec A","body":"Uses [[ghost]].","owner":"","relations":[]}
+	]}`
+	pBadRef := filepath.Join(t.TempDir(), "bad-ref.json")
+	os.WriteFile(pBadRef, []byte(badRef), 0o644)
+	r.reject("references missing spec: ghost", "specgate", "import", pBadRef)
+}
+
+func TestAddFromAndWarnings(t *testing.T) {
+	r := newRepo(t)
+	// --from declares incoming dependency in one shot so [[cart-page]] passes verify immediately.
+	r.ok("specgate", "add", "promo-banner",
+		"--group", "interface",
+		"--title", "Promo banner",
+		"--body", "Reads [[cart-page]].",
+		"--from", "cart-page",
+		"--yes")
+	r.ok("specgate", "check", "cart-page", "promo-banner", "--result", "unchanged", "--reason", "banner added")
+	r.ok("specgate", "verify")
+	r.commit()
+
+	// Unlinked reference on edit prints actionable warning.
+	o := r.ok("specgate", "edit", "promo-banner", "--body", "Reads [[cart-page]] and [[checkout-page]].")
+	if !strings.Contains(o, "Warning:") || !strings.Contains(o, "specgate link checkout-page promo-banner") {
+		t.Fatalf("expected actionable warning on edit, got:\n%s", o)
+	}
+}
+
+func TestListAndGraphFilters(t *testing.T) {
+	r := newRepo(t)
+
+	// list --group and --prefix
+	o := r.ok("specgate", "list", "--group", "data")
+	if !strings.Contains(o, "cart-data") || strings.Contains(o, "cart-page") {
+		t.Fatalf("unexpected list --group output:\n%s", o)
+	}
+	o = r.ok("specgate", "list", "--prefix", "checkout-")
+	if !strings.Contains(o, "checkout-page") || !strings.Contains(o, "checkout-endpoint") || strings.Contains(o, "cart-page") {
+		t.Fatalf("unexpected list --prefix output:\n%s", o)
+	}
+	r.reject("invalid group", "specgate", "list", "--group", "unknown")
+
+	// graph --prefix and --focus (1-hop neighborhood)
+	g := r.ok("specgate", "graph", "--prefix", "checkout-")
+	if !strings.Contains(g, "Checkout page") || !strings.Contains(g, "Checkout endpoint") || strings.Contains(g, "Product page") {
+		t.Fatalf("unexpected graph --prefix output:\n%s", g)
+	}
+	gf := r.ok("specgate", "graph", "--focus", "product-page")
+	if !strings.Contains(gf, "Product page") || !strings.Contains(gf, "Cart page") || strings.Contains(gf, "Cart data") {
+		t.Fatalf("unexpected graph --focus output:\n%s", gf)
+	}
+	r.reject("spec not found", "specgate", "graph", "--focus", "nonexistent")
+}
+
+

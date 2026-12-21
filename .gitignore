@@ -1,4 +1,6 @@
 .DS_Store
+.npmrc
+npm/.npmrc
 npm/bin/
 npm/README.md
 dist/

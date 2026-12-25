@@ -40,7 +40,23 @@ git add specs && git commit
 
 A relation `A -> B` means `B` must be reviewed whenever `A` changes. Run `specgate help` for all commands.
 
+## Files, Generated Artifacts, and Canvas
+
+```sh
+specgate trace cart-page "src/cart/"         # link a spec to its implementation
+specgate why src/cart/add.ts                 # which specs does this file implement?
+specgate check cart-page --result unchanged --reason "Refactor only"
+specgate cover "src/"                        # reject new files that belong to no spec
+specgate artifact board --in "src/story/,specs/*.md" --out "docs/board.canvas" --cmd "npm run board"
+specgate build board                         # regenerate and record inputs and outputs
+specgate canvas docs/spec-graph.canvas       # Obsidian canvas kept equal to the spec graph
+```
+
+A traced spec must be checked again whenever its text or any of its files change. Specgate compares Git blob hashes, so the result is deterministic. Hooks never run an artifact command; they only report that it is stale. On a canvas, specgate owns the cards and arrows whose id starts with `sg-`; positions and hand-made notes are preserved. The database moves to format 2 the first time any of these features is used, and older versions then refuse to open it.
+
 ## Limitations
+
+- Specgate detects that a linked file changed, not whether the change is correct; the reason in `specs/CHECKS.md` needs human review.
 
 - Unrecorded relations cannot be detected automatically.
 - Semantically wrong reasons are still accepted by the gate, so review `specs/CHECKS.md` in pull requests.

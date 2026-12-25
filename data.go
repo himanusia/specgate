@@ -38,10 +38,17 @@ type Store struct {
 	Relations []Relation
 	Reviews   map[[2]string]Review
 	Unlinked  []Unlinked
+
+	Traces       []Trace
+	TraceReviews map[string]TraceReview
+	Artifacts    map[string]Artifact
+	Stamps       Stamps
+	Covers       []string
+	Canvases     []string
 }
 
 func emptyStore() *Store {
-	return &Store{Specs: map[string]Spec{}, Reviews: map[[2]string]Review{}}
+	return &Store{Specs: map[string]Spec{}, Reviews: map[[2]string]Review{}, TraceReviews: map[string]TraceReview{}, Artifacts: map[string]Artifact{}, Stamps: Stamps{}}
 }
 
 const schema = `
@@ -94,6 +101,12 @@ func (d *Store) normalize() {
 			delete(d.Reviews, k)
 		}
 	}
+	sort.Slice(d.Traces, func(i, j int) bool {
+		a, b := d.Traces[i], d.Traces[j]
+		return a.Spec < b.Spec || a.Spec == b.Spec && a.Pattern < b.Pattern
+	})
+	sort.Strings(d.Covers)
+	sort.Strings(d.Canvases)
 }
 
 func openDB(p, mode string) (*sql.DB, error) {
@@ -119,7 +132,7 @@ func loadDB(p string) (*Store, error) {
 	if err := db.QueryRow("PRAGMA user_version").Scan(&v); err != nil {
 		return nil, fail("cannot read spec.db: %v", err)
 	}
-	if v != 1 {
+	if v != 1 && v != 2 {
 		return nil, fail("unsupported spec.db version: %d", v)
 	}
 	d := emptyStore()
@@ -164,6 +177,47 @@ func loadDB(p string) (*Store, error) {
 		d.Unlinked = append(d.Unlinked, l)
 		return e
 	})
+	if v == 2 {
+		read("SELECT spec, pattern FROM trace ORDER BY spec, pattern", func(r *sql.Rows) error {
+			var t Trace
+			e := r.Scan(&t.Spec, &t.Pattern)
+			d.Traces = append(d.Traces, t)
+			return e
+		})
+		read("SELECT spec, ver, result, reason, reviewer, reviewed_at FROM trace_review", func(r *sql.Rows) error {
+			var id string
+			var c TraceReview
+			e := r.Scan(&id, &c.Ver, &c.Result, &c.Reason, &c.By, &c.Date)
+			d.TraceReviews[id] = c
+			return e
+		})
+		read("SELECT name, outputs, inputs, cmd FROM artifact", func(r *sql.Rows) error {
+			var n string
+			var a Artifact
+			e := r.Scan(&n, &a.Outputs, &a.Inputs, &a.Cmd)
+			d.Artifacts[n] = a
+			return e
+		})
+		read("SELECT owner, path, blob FROM stamp", func(r *sql.Rows) error {
+			var k [2]string
+			var b string
+			e := r.Scan(&k[0], &k[1], &b)
+			d.Stamps[k] = b
+			return e
+		})
+		read("SELECT pattern FROM cover ORDER BY pattern", func(r *sql.Rows) error {
+			var x string
+			e := r.Scan(&x)
+			d.Covers = append(d.Covers, x)
+			return e
+		})
+		read("SELECT path FROM canvas ORDER BY path", func(r *sql.Rows) error {
+			var x string
+			e := r.Scan(&x)
+			d.Canvases = append(d.Canvases, x)
+			return e
+		})
+	}
 	if err != nil {
 		return nil, fail("cannot read spec.db: %v", err)
 	}
@@ -185,6 +239,11 @@ func writeStore(d *Store) error {
 	defer db.Close()
 	if _, err := db.Exec(schema); err != nil {
 		return err
+	}
+	if d.usesTraces() { // stay readable by older versions until file links are used
+		if _, err := db.Exec(traceSchema); err != nil {
+			return err
+		}
 	}
 	tx, err := db.Begin()
 	if err != nil {
@@ -211,6 +270,37 @@ func writeStore(d *Store) error {
 	}
 	for _, l := range d.Unlinked {
 		execStmt("INSERT INTO unlinked VALUES (?,?,?,?,?)", l.From, l.To, l.Reason, l.By, l.Date)
+	}
+	if d.usesTraces() {
+		for _, t := range d.Traces {
+			execStmt("INSERT INTO trace VALUES (?,?)", t.Spec, t.Pattern)
+		}
+		for _, id := range d.ids() {
+			if c, ok := d.TraceReviews[id]; ok {
+				execStmt("INSERT INTO trace_review VALUES (?,?,?,?,?,?)", id, c.Ver, c.Result, c.Reason, c.By, c.Date)
+			}
+		}
+		for _, n := range d.artifactNames() {
+			a := d.Artifacts[n]
+			execStmt("INSERT INTO artifact VALUES (?,?,?,?)", n, a.Outputs, a.Inputs, a.Cmd)
+		}
+		var stamps [][2]string
+		for k := range d.Stamps {
+			stamps = append(stamps, k)
+		}
+		sort.Slice(stamps, func(i, j int) bool {
+			a, b := stamps[i], stamps[j]
+			return a[0] < b[0] || a[0] == b[0] && a[1] < b[1]
+		})
+		for _, k := range stamps {
+			execStmt("INSERT INTO stamp VALUES (?,?,?)", k[0], k[1], d.Stamps[k])
+		}
+		for _, x := range d.Covers {
+			execStmt("INSERT INTO cover VALUES (?)", x)
+		}
+		for _, x := range d.Canvases {
+			execStmt("INSERT INTO canvas VALUES (?)", x)
+		}
 	}
 	if err != nil {
 		return err
@@ -243,7 +333,7 @@ func writeStore(d *Store) error {
 			}
 		}
 	}
-	return nil
+	return d.writeCanvases()
 }
 
 // mergeThree performs a 3-way map merge. Keys changed differently on both sides are returned as conflicts.
@@ -371,15 +461,21 @@ func cmdMerge(pick string) error {
 			d.Unlinked = append(d.Unlinked, l)
 		}
 	}
+	if err := mergeTraces(d, base, ours, theirs); err != nil {
+		return err
+	}
 	if err := writeStore(d); err != nil {
 		return err
 	}
-	if _, err := git("add", "-A", "--", "specs"); err != nil {
+	if _, err := git(append([]string{"add", "-A", "--", "specs"}, d.Canvases...)...); err != nil {
 		return err
 	}
 	fmt.Println("specs/ merged.")
-	printPending(d)
-	if len(d.pending()) > 0 {
+	open, err := printPending(d)
+	if err != nil {
+		return err
+	}
+	if open {
 		fmt.Println("After checking all pending relations, run: git add specs && git commit")
 	}
 	return nil

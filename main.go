@@ -1086,6 +1086,12 @@ func cmdInit() error {
 		return err
 	}
 	dir = strings.TrimSpace(dir)
+	// Husky v9 sets core.hooksPath to .husky/_ (generated/untracked shims);
+	// tracked project hooks live one directory up in .husky/.
+	isHusky := filepath.Base(dir) == "_" && filepath.Base(filepath.Dir(dir)) == ".husky"
+	if isHusky {
+		dir = filepath.Dir(dir)
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
@@ -1100,14 +1106,22 @@ func cmdInit() error {
 		case strings.Contains(existing, hookMarker):
 			continue
 		case existing == "":
-			existing = "#!/bin/sh\n" + hookScript
+			if isHusky {
+				existing = hookScript
+			} else {
+				existing = "#!/bin/sh\n" + hookScript
+			}
 		default: // keep existing shell hook running after specgate verification
 			firstLine, rest, _ := strings.Cut(existing, "\n")
-			if !regexp.MustCompile(`^#!.*\b(sh|bash|zsh|dash)\b`).MatchString(firstLine) {
+			if regexp.MustCompile(`^#!.*\b(sh|bash|zsh|dash)\b`).MatchString(firstLine) {
+				existing = firstLine + "\n" + hookScript + rest
+			} else if isHusky && !strings.HasPrefix(firstLine, "#!") {
+				// Husky v9 hooks are plain shell scripts without a shebang line.
+				existing = hookScript + existing
+			} else {
 				fmt.Printf("%s already exists and is not a shell script. Add manually: specgate verify --staged\n", p)
 				continue
 			}
-			existing = firstLine + "\n" + hookScript + rest
 		}
 		if err := os.WriteFile(p, []byte(existing), 0o755); err != nil {
 			return err

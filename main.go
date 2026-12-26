@@ -27,8 +27,13 @@ const guideText = `Rules for agents using specgate:
    - If the target spec needs changes: edit it, then run specgate check <from> <to> --result updated --reason "..."
    - If no change is needed: run specgate check <from> <to> --result unchanged --reason "..."
 5. Repeat until specgate pending is empty, then commit. Never use git commit --no-verify.
-6. If specgate blocks editing a spec a second time before commit, stop and ask a human.
-7. New specs and their relations must be approved by a human before saving with --yes.
+6. Before editing code, run: specgate why <path>. It lists the specs that file implements.
+   If the behavior changes, edit the spec first. After editing code or a traced spec, run:
+   specgate check <id> --result updated|unchanged --reason "..."
+   A new file under a covered folder must be linked with: specgate trace <id> <path>
+7. If verify reports a stale artifact, run specgate build <name>. Never edit generated files by hand.
+8. If specgate blocks editing a spec a second time before commit, stop and ask a human.
+9. New specs and their relations must be approved by a human before saving with --yes.
 `
 
 const helpText = `specgate <command>
@@ -43,6 +48,15 @@ const helpText = `specgate <command>
   list [--group G] [--prefix P] [--json]  list specs with optional filters
   get <id> [--json] | pending [--json]    inspect a spec or pending relations
   check <from> <to> --result updated|unchanged --reason R [--by B]
+  trace <id> <pattern[,pattern]>          link a spec to its implementation files (*, **, dir/)
+  untrace <id> <pattern> --reason R       remove a file link and log the reason
+  check <id> --result updated|unchanged --reason R   check a spec against its traced files
+  why <path> [--json]                     show which specs and artifacts a file belongs to
+  cover <pattern> [--remove]              require every matching file to belong to a spec
+  coverage [--json]                       count files per spec and list files without one
+  artifact <name> --out A --in B --cmd C  register generated files (--remove to drop)
+  build <name>                            run an artifact's command and record its inputs and outputs
+  canvas <file.canvas> [--remove]         keep an Obsidian canvas in sync with the spec graph
   verify [--staged]                       check all consistency rules (used by hooks and CI)
   merge [--pick id=ours,id2=theirs]       resolve specs/ conflicts during git merge
   graph [--group G] [--prefix P] [--focus ID]  print spec graph in Mermaid format
@@ -63,10 +77,10 @@ func fail(f string, a ...any) error { return fmt.Errorf(f, a...) }
 var valueOpts = map[string]bool{
 	"group": true, "title": true, "body": true, "owner": true,
 	"to": true, "from": true, "both": false, "reason": true, "result": true, "by": true, "pick": true,
-	"prefix": true, "focus": true,
+	"prefix": true, "focus": true, "out": true, "in": true, "cmd": true,
 }
 var flagOpts = map[string]bool{
-	"yes": true, "json": true, "staged": true, "human": true, "both": true,
+	"yes": true, "json": true, "staged": true, "human": true, "both": true, "remove": true,
 }
 
 type args struct {
@@ -445,6 +459,9 @@ func (d *Store) markdown() map[string]string {
 				fmt.Fprintf(&b, "- [%s](%s.md)\n", x.To, x.To)
 			}
 		}
+		if p := d.patternsOf(id); len(p) > 0 {
+			b.WriteString("\n## Files\n\n- `" + strings.Join(p, "`\n- `") + "`\n")
+		}
 		r[id+".md"] = b.String()
 	}
 	cell := strings.NewReplacer("|", "\\|", "\r", " ", "\n", " ")
@@ -454,6 +471,14 @@ func (d *Store) markdown() map[string]string {
 	for _, k := range keys {
 		if c, ok := d.Reviews[k]; ok {
 			fmt.Fprintf(&b, "| %s, %s | %s | %s | %s | %s | %s, %s |\n", k[0], k[1], c.Result, cell.Replace(c.Reason), cell.Replace(c.By), c.Date, c.VerA, c.VerB)
+		}
+	}
+	if len(d.TraceReviews) > 0 {
+		b.WriteString("\n## File Checks\n\n| Spec | Result | Reason | By | Date | Version |\n|---|---|---|---|---|---|\n")
+		for _, id := range d.ids() {
+			if c, ok := d.TraceReviews[id]; ok {
+				fmt.Fprintf(&b, "| %s | %s | %s | %s | %s | %s |\n", id, c.Result, cell.Replace(c.Reason), cell.Replace(c.By), c.Date, c.Ver)
+			}
 		}
 	}
 	if len(d.Unlinked) > 0 {
@@ -582,13 +607,24 @@ func printJSON(v any) error {
 	return e.Encode(v)
 }
 
-func printPending(d *Store) {
-	p := d.pending()
-	if len(p) == 0 {
-		fmt.Println("All relations reviewed.")
-		return
+// printPending reports open relations and file checks, and whether there are any.
+func printPending(d *Store) (bool, error) {
+	files := []FilePending{}
+	if len(d.Traces) > 0 {
+		t, err := workTree(d.allPatterns())
+		if err != nil {
+			return false, err
+		}
+		files = d.pendingFiles(t)
 	}
-	fmt.Printf("%d pending relation(s):\n", len(p))
+	p := d.pending()
+	if len(p)+len(files) == 0 {
+		fmt.Println("All relations reviewed.")
+		return false, nil
+	}
+	if len(p) > 0 {
+		fmt.Printf("%d pending relation(s):\n", len(p))
+	}
 	for _, x := range p {
 		arrow := "->"
 		if x.Bidirectional {
@@ -596,6 +632,13 @@ func printPending(d *Store) {
 		}
 		fmt.Printf("  %s %s %s\n", x.From, arrow, x.To)
 	}
+	if len(files) > 0 {
+		fmt.Printf("%d pending file check(s):\n", len(files))
+		for _, x := range files {
+			fmt.Println("  " + x.String())
+		}
+	}
+	return true, nil
 }
 
 func run(in []string) error {
@@ -615,13 +658,14 @@ func run(in []string) error {
 	arity := map[string]int{
 		"add": 1, "import": 1, "edit": 1, "rm": 1, "get": 1,
 		"link": 2, "unlink": 2, "check": 2,
+		"trace": 2, "untrace": 2, "why": 1, "cover": 1, "coverage": 0, "artifact": 1, "build": 1, "canvas": 1,
 		"init": 0, "list": 0, "pending": 0, "verify": 0, "merge": 0, "graph": 0,
 	}
 	n, ok := arity[cmd]
 	if !ok {
 		return fail("unknown command: %s (run: specgate help)", cmd)
 	}
-	if len(a.pos) != n {
+	if len(a.pos) != n && !(cmd == "check" && len(a.pos) == 1) {
 		return fail("%s expects %d argument(s), got %d (run: specgate help)", cmd, n, len(a.pos))
 	}
 	if cmd == "import" { // resolve path before chdir to repo root
@@ -674,10 +718,21 @@ func run(in []string) error {
 		return nil
 	case "pending":
 		if a.has("json") {
-			return printJSON(d.pending())
+			t, err := workTree(d.allPatterns())
+			if err != nil {
+				return err
+			}
+			return printJSON(struct {
+				Relations []Pending     `json:"relations"`
+				Files     []FilePending `json:"files"`
+			}{d.pending(), d.pendingFiles(t)})
 		}
-		printPending(d)
-		return nil
+		_, err := printPending(d)
+		return err
+	case "why":
+		return cmdWhy(d, a)
+	case "coverage":
+		return cmdCoverage(d, a)
 	case "graph":
 		ids, err := d.filterIDs(a.o["group"], a.o["prefix"], a.o["focus"])
 		if err != nil {
@@ -866,7 +921,45 @@ func run(in []string) error {
 				return fail("%s still has relation %s -> %s; unlink it first", id, r.From, r.To)
 			}
 		}
+		if p := d.patternsOf(id); len(p) > 0 {
+			return fail("%s still has traced files (%s); untrace them first", id, strings.Join(p, ", "))
+		}
 		delete(d.Specs, id)
+	case "trace":
+		if err := cmdTrace(d, a); err != nil {
+			return err
+		}
+	case "untrace":
+		if err := cmdUntrace(d, a); err != nil {
+			return err
+		}
+	case "artifact":
+		if err := cmdArtifact(d, a); err != nil {
+			return err
+		}
+	case "build":
+		if err := cmdBuild(d, a.pos[0]); err != nil {
+			return err
+		}
+	case "cover", "canvas":
+		p, err := cleanPattern(a.pos[0])
+		if err != nil {
+			return err
+		}
+		list := &d.Covers
+		if cmd == "canvas" {
+			list = &d.Canvases
+			if !strings.HasSuffix(p, ".canvas") || strings.ContainsAny(p, "*?") {
+				return fail("canvas must be one .canvas file")
+			}
+		}
+		if !a.has("remove") {
+			*list = appendUnique(*list, p)
+		} else if kept, ok := without(*list, p); ok {
+			*list = kept
+		} else {
+			return fail("%s not found: %s", cmd, p)
+		}
 	case "link":
 		if err := d.addRelation(a.pos[0], a.pos[1]); err != nil {
 			return err
@@ -893,7 +986,11 @@ func run(in []string) error {
 		d.Unlinked = append(d.Unlinked, Unlinked{a.pos[0], a.pos[1], strings.TrimSpace(a.o["reason"]), reviewer(a), today()})
 		d.normalize()
 	case "check":
-		if err := cmdCheck(d, a); err != nil {
+		check := cmdCheck
+		if len(a.pos) == 1 {
+			check = cmdCheckFiles
+		}
+		if err := check(d, a); err != nil {
 			return err
 		}
 	}
@@ -903,8 +1000,8 @@ func run(in []string) error {
 	if err := afterWrite(); err != nil {
 		return err
 	}
-	printPending(d)
-	return nil
+	_, err = printPending(d)
+	return err
 }
 
 func cmdCheck(d *Store, a args) error {
@@ -1050,7 +1147,18 @@ func cmdVerify(staged bool) error {
 		}
 		return nil
 	}
-	if m := d.problems(md); len(m) > 0 {
+	m := d.problems(md)
+	if d.usesTraces() {
+		t, err := indexTree()
+		if !staged {
+			t, err = workTree(d.allPatterns())
+		}
+		if err != nil {
+			return err
+		}
+		m = append(m, d.treeProblems(t)...)
+	}
+	if len(m) > 0 {
 		return fail("REJECTED\n  %s", strings.Join(m, "\n  "))
 	}
 	fmt.Println("PASSED: all specs are consistent.")
@@ -1086,6 +1194,12 @@ func cmdInit() error {
 		return err
 	}
 	dir = strings.TrimSpace(dir)
+	// Husky v9 sets core.hooksPath to .husky/_ (generated/untracked shims);
+	// tracked project hooks live one directory up in .husky/.
+	isHusky := filepath.Base(dir) == "_" && filepath.Base(filepath.Dir(dir)) == ".husky"
+	if isHusky {
+		dir = filepath.Dir(dir)
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
@@ -1100,14 +1214,22 @@ func cmdInit() error {
 		case strings.Contains(existing, hookMarker):
 			continue
 		case existing == "":
-			existing = "#!/bin/sh\n" + hookScript
+			if isHusky {
+				existing = hookScript
+			} else {
+				existing = "#!/bin/sh\n" + hookScript
+			}
 		default: // keep existing shell hook running after specgate verification
 			firstLine, rest, _ := strings.Cut(existing, "\n")
-			if !regexp.MustCompile(`^#!.*\b(sh|bash|zsh|dash)\b`).MatchString(firstLine) {
+			if regexp.MustCompile(`^#!.*\b(sh|bash|zsh|dash)\b`).MatchString(firstLine) {
+				existing = firstLine + "\n" + hookScript + rest
+			} else if isHusky && !strings.HasPrefix(firstLine, "#!") {
+				// Husky v9 hooks are plain shell scripts without a shebang line.
+				existing = hookScript + existing
+			} else {
 				fmt.Printf("%s already exists and is not a shell script. Add manually: specgate verify --staged\n", p)
 				continue
 			}
-			existing = firstLine + "\n" + hookScript + rest
 		}
 		if err := os.WriteFile(p, []byte(existing), 0o755); err != nil {
 			return err

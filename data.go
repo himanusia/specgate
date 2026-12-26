@@ -45,10 +45,11 @@ type Store struct {
 	Stamps       Stamps
 	Covers       []string
 	Canvases     []string
+	Facts        map[string]Fact
 }
 
 func emptyStore() *Store {
-	return &Store{Specs: map[string]Spec{}, Reviews: map[[2]string]Review{}, TraceReviews: map[string]TraceReview{}, Artifacts: map[string]Artifact{}, Stamps: Stamps{}}
+	return &Store{Specs: map[string]Spec{}, Reviews: map[[2]string]Review{}, TraceReviews: map[string]TraceReview{}, Artifacts: map[string]Artifact{}, Stamps: Stamps{}, Facts: map[string]Fact{}}
 }
 
 const schema = `
@@ -132,7 +133,7 @@ func loadDB(p string) (*Store, error) {
 	if err := db.QueryRow("PRAGMA user_version").Scan(&v); err != nil {
 		return nil, fail("cannot read spec.db: %v", err)
 	}
-	if v != 1 && v != 2 {
+	if v != 1 && v != 2 && v != 3 {
 		return nil, fail("unsupported spec.db version: %d", v)
 	}
 	d := emptyStore()
@@ -177,7 +178,7 @@ func loadDB(p string) (*Store, error) {
 		d.Unlinked = append(d.Unlinked, l)
 		return e
 	})
-	if v == 2 {
+	if v >= 2 {
 		read("SELECT spec, pattern FROM trace ORDER BY spec, pattern", func(r *sql.Rows) error {
 			var t Trace
 			e := r.Scan(&t.Spec, &t.Pattern)
@@ -218,6 +219,21 @@ func loadDB(p string) (*Store, error) {
 			return e
 		})
 	}
+	if v >= 3 {
+		read("SELECT name, spec, source, match_re, scale, says, in_pats, except_pats FROM fact ORDER BY name", func(r *sql.Rows) error {
+			var name string
+			var row factRow
+			if e := r.Scan(&name, &row.Spec, &row.Source, &row.Match, &row.Scale, &row.Says, &row.In, &row.Except); e != nil {
+				return e
+			}
+			f, e := rowToFact(name, row)
+			if e != nil {
+				return e
+			}
+			d.Facts[name] = f
+			return nil
+		})
+	}
 	if err != nil {
 		return nil, fail("cannot read spec.db: %v", err)
 	}
@@ -240,8 +256,13 @@ func writeStore(d *Store) error {
 	if _, err := db.Exec(schema); err != nil {
 		return err
 	}
-	if d.usesTraces() { // stay readable by older versions until file links are used
+	if d.usesTraces() || d.usesFacts() { // stay readable by older versions until file links or facts are used
 		if _, err := db.Exec(traceSchema); err != nil {
+			return err
+		}
+	}
+	if d.usesFacts() {
+		if _, err := db.Exec(factSchema); err != nil {
 			return err
 		}
 	}
@@ -271,7 +292,7 @@ func writeStore(d *Store) error {
 	for _, l := range d.Unlinked {
 		execStmt("INSERT INTO unlinked VALUES (?,?,?,?,?)", l.From, l.To, l.Reason, l.By, l.Date)
 	}
-	if d.usesTraces() {
+	if d.usesTraces() || d.usesFacts() {
 		for _, t := range d.Traces {
 			execStmt("INSERT INTO trace VALUES (?,?)", t.Spec, t.Pattern)
 		}
@@ -300,6 +321,12 @@ func writeStore(d *Store) error {
 		}
 		for _, x := range d.Canvases {
 			execStmt("INSERT INTO canvas VALUES (?)", x)
+		}
+	}
+	if d.usesFacts() {
+		for _, n := range d.factNames() {
+			r := factToRow(d.Facts[n])
+			execStmt("INSERT INTO fact VALUES (?,?,?,?,?,?,?,?)", n, r.Spec, r.Source, r.Match, r.Scale, r.Says, r.In, r.Except)
 		}
 	}
 	if err != nil {
@@ -462,6 +489,9 @@ func cmdMerge(pick string) error {
 		}
 	}
 	if err := mergeTraces(d, base, ours, theirs); err != nil {
+		return err
+	}
+	if err := mergeFacts(d, base, ours, theirs); err != nil {
 		return err
 	}
 	if err := writeStore(d); err != nil {

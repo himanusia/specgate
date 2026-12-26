@@ -253,7 +253,15 @@ func scanFact(t Tree, f Fact) (string, []factHit, error) {
 		}
 		return hits[i].Start < hits[j].Start
 	})
-	return expected, hits, nil
+	// Two --says forms can match the same text. Keep one, or --fix would edit it twice.
+	uniq := hits[:0]
+	for _, h := range hits {
+		if n := len(uniq); n > 0 && uniq[n-1].Path == h.Path && h.Start < uniq[n-1].End {
+			continue
+		}
+		uniq = append(uniq, h)
+	}
+	return expected, uniq, nil
 }
 
 func (d *Store) factProblems(t Tree) (m []string) {

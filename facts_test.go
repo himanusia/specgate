@@ -203,3 +203,19 @@ func TestGuideMentionsFacts(t *testing.T) {
 		t.Fatalf("guide should mention facts:\n%s", out)
 	}
 }
+
+func TestFactFixOverlappingSays(t *testing.T) {
+	r := factRepo(t)
+	r.write("limits.ts", "export const MAX_MB = 100;\n")
+	r.write("docs/guide.md", "Allows 40 MB per release, then stops.\n")
+	r.ok("specgate", "fact", "limits", "max-mb",
+		"--source", "limits.ts",
+		"--match", `MAX_MB = (\d+)`,
+		"--says", "{} MB per release",
+		"--says", "Allows {} MB",
+		"--except", "docs/old-changelog.md")
+	r.ok("specgate", "fact", "max-mb", "--fix")
+	if got := r.read("docs/guide.md"); got != "Allows 100 MB per release, then stops.\n" {
+		t.Fatalf("overlapping forms corrupted the file: %q", got)
+	}
+}

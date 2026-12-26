@@ -54,6 +54,19 @@ specgate canvas docs/spec-graph.canvas       # Obsidian canvas kept equal to the
 
 A traced spec must be checked again whenever its text or any of its files change. Specgate compares Git blob hashes, so the result is deterministic. Hooks never run an artifact command; they only report that it is stale. On a canvas, specgate owns the cards and arrows whose id starts with `sg-`; positions and hand-made notes are preserved. The database moves to format 2 the first time any of these features is used, and older versions then refuse to open it.
 
+## Facts
+
+When a number or name is repeated across code, docs, and tests, a spec can own it as a fact with one source:
+
+```sh
+specgate fact limits max-mb --source limits.ts --match 'MAX_MB = (\d+)' --says '{} MB per release' --except docs/old-changelog.md
+specgate facts [--json]                       # list values and every matching copy
+specgate fact max-mb --fix                    # rewrite stale copies outside the source and --except
+specgate fact max-mb --remove --reason "..."  # remove a fact and log the reason
+```
+
+Use `--scale N` to multiply numeric values from the source, repeat `--says` for alternate phrasings, and limit the search with `--in <pattern>` or exclude paths with `--except <pattern>`. `specgate verify` checks every Git-tracked text file and fails on stale copies (`file:line: says X, source says Y`), a missing source, no match, or more than one match. `specgate verify --staged` checks the staged index. Using facts moves `specs/spec.db` to format 3; existing databases without facts stay unchanged.
+
 ## Limitations
 
 - Specgate detects that a linked file changed, not whether the change is correct; the reason in `specs/CHECKS.md` needs human review.

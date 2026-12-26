@@ -34,6 +34,7 @@ const guideText = `Rules for agents using specgate:
 7. If verify reports a stale artifact, run specgate build <name>. Never edit generated files by hand.
 8. If specgate blocks editing a spec a second time before commit, stop and ask a human.
 9. New specs and their relations must be approved by a human before saving with --yes.
+10. When a number or name is repeated across files, register it with specgate fact <spec> <name> --source <file> --match '<regex>' --says '<text with {}>' and run specgate facts or specgate fact <name> --fix when the source changes.
 `
 
 const helpText = `specgate <command>
@@ -57,6 +58,9 @@ const helpText = `specgate <command>
   artifact <name> --out A --in B --cmd C  register generated files (--remove to drop)
   build <name>                            run an artifact's command and record its inputs and outputs
   canvas <file.canvas> [--remove]         keep an Obsidian canvas in sync with the spec graph
+  fact <spec> <name> --source F --match R [--scale N] --says S [--in P] [--except P]
+  fact <name> --fix | --remove --reason R rewrite stale copies or remove a fact
+  facts [--json]                          list facts and every place that repeats them
   verify [--staged]                       check all consistency rules (used by hooks and CI)
   merge [--pick id=ours,id2=theirs]       resolve specs/ conflicts during git merge
   graph [--group G] [--prefix P] [--focus ID]  print spec graph in Mermaid format
@@ -78,20 +82,22 @@ var valueOpts = map[string]bool{
 	"group": true, "title": true, "body": true, "owner": true,
 	"to": true, "from": true, "both": false, "reason": true, "result": true, "by": true, "pick": true,
 	"prefix": true, "focus": true, "out": true, "in": true, "cmd": true,
+	"source": true, "match": true, "scale": true, "says": true, "except": true,
 }
 var flagOpts = map[string]bool{
-	"yes": true, "json": true, "staged": true, "human": true, "both": true, "remove": true,
+	"yes": true, "json": true, "staged": true, "human": true, "both": true, "remove": true, "fix": true,
 }
 
 type args struct {
-	pos []string
-	o   map[string]string
+	pos   []string
+	o     map[string]string
+	multi map[string][]string
 }
 
 func (a args) has(k string) bool { _, ok := a.o[k]; return ok }
 
 func parseArgs(cmd string, in []string) (args, error) {
-	a := args{o: map[string]string{}}
+	a := args{o: map[string]string{}, multi: map[string][]string{}}
 	for i := 0; i < len(in); i++ {
 		s := in[i]
 		if !strings.HasPrefix(s, "--") {
@@ -111,6 +117,7 @@ func parseArgs(cmd string, in []string) (args, error) {
 			return a, fail("unknown option: --%s", k)
 		}
 		a.o[k] = v
+		a.multi[k] = append(a.multi[k], v)
 	}
 	if a.o["body"] == "-" {
 		b, err := io.ReadAll(os.Stdin)
@@ -659,13 +666,15 @@ func run(in []string) error {
 		"add": 1, "import": 1, "edit": 1, "rm": 1, "get": 1,
 		"link": 2, "unlink": 2, "check": 2,
 		"trace": 2, "untrace": 2, "why": 1, "cover": 1, "coverage": 0, "artifact": 1, "build": 1, "canvas": 1,
+		"fact": 2, "facts": 0,
 		"init": 0, "list": 0, "pending": 0, "verify": 0, "merge": 0, "graph": 0,
 	}
 	n, ok := arity[cmd]
 	if !ok {
 		return fail("unknown command: %s (run: specgate help)", cmd)
 	}
-	if len(a.pos) != n && !(cmd == "check" && len(a.pos) == 1) {
+	factSingle := cmd == "fact" && len(a.pos) == 1 && (a.has("remove") || a.has("fix"))
+	if len(a.pos) != n && !(cmd == "check" && len(a.pos) == 1) && !factSingle {
 		return fail("%s expects %d argument(s), got %d (run: specgate help)", cmd, n, len(a.pos))
 	}
 	if cmd == "import" { // resolve path before chdir to repo root
@@ -733,6 +742,12 @@ func run(in []string) error {
 		return cmdWhy(d, a)
 	case "coverage":
 		return cmdCoverage(d, a)
+	case "facts":
+		return cmdFacts(d, a)
+	case "fact":
+		if a.has("fix") {
+			return cmdFactFix(d, a.pos[0])
+		}
 	case "graph":
 		ids, err := d.filterIDs(a.o["group"], a.o["prefix"], a.o["focus"])
 		if err != nil {
@@ -924,7 +939,14 @@ func run(in []string) error {
 		if p := d.patternsOf(id); len(p) > 0 {
 			return fail("%s still has traced files (%s); untrace them first", id, strings.Join(p, ", "))
 		}
+		if f := d.factsOf(id); len(f) > 0 {
+			return fail("%s still owns facts (%s); remove them first", id, strings.Join(f, ", "))
+		}
 		delete(d.Specs, id)
+	case "fact":
+		if err := cmdFact(d, a); err != nil {
+			return err
+		}
 	case "trace":
 		if err := cmdTrace(d, a); err != nil {
 			return err
@@ -1157,6 +1179,13 @@ func cmdVerify(staged bool) error {
 			return err
 		}
 		m = append(m, d.treeProblems(t)...)
+	}
+	if d.usesFacts() {
+		ft, err := trackedTree(staged)
+		if err != nil {
+			return err
+		}
+		m = append(m, d.factProblems(ft)...)
 	}
 	if len(m) > 0 {
 		return fail("REJECTED\n  %s", strings.Join(m, "\n  "))

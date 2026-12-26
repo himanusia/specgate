@@ -786,7 +786,11 @@ func cmdCoverage(d *Store, a args) error {
 		Specs    []row    `json:"specs"`
 		Covered  int      `json:"covered_files"`
 		Orphaned []string `json:"files_without_spec"`
+		Warning  string   `json:"warning,omitempty"`
 	}{Specs: []row{}, Orphaned: []string{}}
+	if len(d.Specs) > 0 && len(d.Covers) == 0 {
+		out.Warning = "no cover pattern is set; run: specgate cover <pattern>"
+	}
 	var pats []string
 	for _, id := range d.ids() {
 		out.Specs = append(out.Specs, row{id, len(t.match(d.patternsOf(id)))})
@@ -818,6 +822,9 @@ func cmdCoverage(d *Store, a args) error {
 		fmt.Printf("%4d  %s%s\n", r.Files, r.Spec, note)
 	}
 	fmt.Printf("\n%d covered file(s), %d without a spec\n", out.Covered, len(out.Orphaned))
+	if out.Warning != "" {
+		fmt.Printf("Warning: %s\n", out.Warning)
+	}
 	for _, p := range out.Orphaned {
 		fmt.Println("  " + p)
 	}
